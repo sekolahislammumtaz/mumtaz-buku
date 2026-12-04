@@ -997,11 +997,11 @@ app.get('/api/admin/qris', authenticateAdmin, async (req, res) => {
   }
 });
 
-// POST save static QRIS for logged-in admin division (or apply to all divisions)
+// POST save static QRIS for logged-in admin division
 app.post('/api/admin/qris', authenticateAdmin, async (req, res) => {
   const division = req.admin.division || 'mumtaz';
   const divMeta = getDivisionMeta(division);
-  const { qris_string, apply_all, level } = req.body;
+  const { qris_string, level } = req.body;
 
   if (!qris_string || typeof qris_string !== 'string' || !qris_string.trim()) {
     return res.status(400).json({ message: 'String QRIS wajib diisi.' });
@@ -1020,19 +1020,7 @@ app.post('/api/admin/qris', authenticateAdmin, async (req, res) => {
   const merchantCity = (val.data.merchantCity || '').trim();
 
   try {
-    if (apply_all === true || apply_all === 'true') {
-      await saveSetting('qris_static_sd', cleanQris);
-      await saveSetting('qris_static_smp_sma', cleanQris);
-      await saveSetting('qris_static_smp_sma_smp', cleanQris);
-      await saveSetting('qris_static_smp_sma_sma', cleanQris);
-      await saveSetting('qris_static_mumtaz', cleanQris);
-      return res.json({
-        message: 'QRIS statis berhasil disimpan untuk seluruh divisi & jenjang (SD, SMP, SMA, Mumtaz).',
-        merchant_name: merchantName,
-        merchant_city: merchantCity,
-        applied_to: ['sd', 'smp_sma', 'smp_sma_smp', 'smp_sma_sma', 'mumtaz']
-      });
-    } else if (division === 'smp_sma') {
+    if (division === 'smp_sma') {
       const targetLevel = (level && String(level).toLowerCase() === 'sma') ? 'sma' : 'smp';
       await saveSetting(`qris_static_smp_sma_${targetLevel}`, cleanQris);
       // Simpan juga ke fallback legacy jika belum pernah terisi

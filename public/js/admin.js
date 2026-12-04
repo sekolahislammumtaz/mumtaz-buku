@@ -1527,10 +1527,8 @@ async function handleSaveQris(event) {
   if (event) event.preventDefault();
 
   const stringInput = document.getElementById('qris-string-input');
-  const applyAllCheckbox = document.getElementById('qris-apply-all');
 
   const qris_string = stringInput ? stringInput.value.trim() : '';
-  const apply_all = applyAllCheckbox ? applyAllCheckbox.checked : false;
 
   if (!qris_string) {
     showToast('String payload QRIS wajib diisi atau dipindai dari gambar.', 'error');
@@ -1539,7 +1537,7 @@ async function handleSaveQris(event) {
 
   try {
     showToast('Menyimpan konfigurasi QRIS...', 'success');
-    const payload = { qris_string, apply_all };
+    const payload = { qris_string };
     if (activeDivision === 'smp_sma') {
       payload.level = activeQrisLevel;
     }
