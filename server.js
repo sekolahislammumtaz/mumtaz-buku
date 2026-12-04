@@ -1,7 +1,9 @@
 const express = require('express');
 const path = require('path');
 const multer = require('multer');
-const xlsx = require('xlsx');
+function getXlsx() {
+  return require('xlsx');
+}
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const QRCode = require('qrcode');
@@ -58,26 +60,11 @@ function verifyOrderToken(order, token) {
   return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(expectedToken));
 }
 
-// Helper membaca QRIS statis divisi dari settings (dengan opsi fallback & multi-jenjang SMP/SMA)
-async function getDivisionStaticQris(division, fallbackToDefault = false, className = null, qrisLevel = null) {
-  const divKey = (division || 'mumtaz').toLowerCase();
+const qrisCache = new Map();
+const QRIS_CACHE_TTL_MS = 60 * 1000;
 
+async function lookupDivisionStaticQris(divKey, fallbackToDefault, level) {
   if (divKey === 'smp_sma') {
-    let level = null;
-    if (qrisLevel) {
-      const ql = String(qrisLevel).toLowerCase().trim();
-      if (ql === 'smp' || ql === 'sma') level = ql;
-    }
-    if (!level && className !== null && className !== undefined) {
-      const numStr = String(className).replace(/[^0-9]/g, '');
-      const num = parseInt(numStr, 10);
-      if (num >= 7 && num <= 9) {
-        level = 'smp';
-      } else if (num >= 10 && num <= 12) {
-        level = 'sma';
-      }
-    }
-
     if (level) {
       const row = await dbQuery.get('SELECT value FROM settings WHERE key = ?', [`qris_static_smp_sma_${level}`]);
       if (row && row.value && row.value.trim()) return row.value.trim();
@@ -127,6 +114,38 @@ async function getDivisionStaticQris(division, fallbackToDefault = false, classN
   return null;
 }
 
+// Helper membaca QRIS statis divisi dari settings (dengan opsi fallback & multi-jenjang SMP/SMA)
+async function getDivisionStaticQris(division, fallbackToDefault = false, className = null, qrisLevel = null) {
+  const divKey = (division || 'mumtaz').toLowerCase();
+  let level = null;
+
+  if (divKey === 'smp_sma') {
+    if (qrisLevel) {
+      const ql = String(qrisLevel).toLowerCase().trim();
+      if (ql === 'smp' || ql === 'sma') level = ql;
+    }
+    if (!level && className !== null && className !== undefined) {
+      const numStr = String(className).replace(/[^0-9]/g, '');
+      const num = parseInt(numStr, 10);
+      if (num >= 7 && num <= 9) {
+        level = 'smp';
+      } else if (num >= 10 && num <= 12) {
+        level = 'sma';
+      }
+    }
+  }
+
+  const cacheKey = `${divKey}:${fallbackToDefault}:${level}`;
+  const cached = qrisCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  const value = await lookupDivisionStaticQris(divKey, fallbackToDefault, level);
+  qrisCache.set(cacheKey, { value, expiresAt: Date.now() + QRIS_CACHE_TTL_MS });
+  return value;
+}
+
 // Helper penyimpanan settings yang kompatibel untuk SQLite, LibSQL, dan Neon PostgreSQL
 async function saveSetting(key, value) {
   const existing = await dbQuery.get('SELECT key FROM settings WHERE key = ?', [key]);
@@ -139,7 +158,15 @@ async function saveSetting(key, value) {
 
 // Middleware
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+  maxAge: '1d',
+  etag: true,
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.html')) {
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+  }
+}));
 
 // Layani file jsQR.js lokal untuk scanner admin
 app.get('/vendor/jsqr.js', (req, res) => {
@@ -631,11 +658,11 @@ app.post('/api/admin/books/import', authenticateAdmin, upload.single('file'), as
   }
 
   try {
-    const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
+    const workbook = getXlsx().read(req.file.buffer, { type: 'buffer' });
     const sheetName = workbook.SheetNames[0];
     const worksheet = workbook.Sheets[sheetName];
     // Convert sheet to JSON array
-    const rows = xlsx.utils.sheet_to_json(worksheet);
+    const rows = getXlsx().utils.sheet_to_json(worksheet);
 
     if (rows.length === 0) {
       return res.status(400).json({ message: 'File Excel kosong atau tidak terbaca.' });
@@ -840,10 +867,10 @@ app.post('/api/admin/students/import', authenticateAdmin, upload.single('file'),
   }
 
   try {
-    const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
+    const workbook = getXlsx().read(req.file.buffer, { type: 'buffer' });
     const sheetName = workbook.SheetNames[0];
     const worksheet = workbook.Sheets[sheetName];
-    const rows = xlsx.utils.sheet_to_json(worksheet);
+    const rows = getXlsx().utils.sheet_to_json(worksheet);
 
     if (rows.length === 0) {
       return res.status(400).json({ message: 'File Excel kosong atau tidak terbaca.' });
@@ -1028,6 +1055,7 @@ app.post('/api/admin/qris', authenticateAdmin, async (req, res) => {
       if (!legacy || !legacy.value || !legacy.value.trim()) {
         await saveSetting('qris_static_smp_sma', cleanQris);
       }
+      qrisCache.clear();
       return res.json({
         message: `QRIS statis berhasil disimpan khusus untuk jenjang ${targetLevel.toUpperCase()} (${divMeta.name}).`,
         merchant_name: merchantName,
@@ -1037,6 +1065,7 @@ app.post('/api/admin/qris', authenticateAdmin, async (req, res) => {
       });
     } else {
       await saveSetting(`qris_static_${division}`, cleanQris);
+      qrisCache.clear();
       return res.json({
         message: `QRIS statis berhasil disimpan khusus untuk divisi ${divMeta.name}.`,
         merchant_name: merchantName,
@@ -1061,12 +1090,14 @@ app.delete('/api/admin/qris', authenticateAdmin, async (req, res) => {
   try {
     if (division === 'smp_sma' && (qrisLevel === 'smp' || qrisLevel === 'sma')) {
       await dbQuery.run('DELETE FROM settings WHERE key = ?', [`qris_static_smp_sma_${qrisLevel}`]);
+      qrisCache.clear();
       return res.json({ message: `QRIS statis jenjang ${qrisLevel.toUpperCase()} (${divMeta.name}) berhasil dihapus/direset.` });
     } else {
       await dbQuery.run('DELETE FROM settings WHERE key = ?', [`qris_static_${division}`]);
       if (division === 'smp_sma') {
         await dbQuery.run('DELETE FROM settings WHERE key IN (?, ?)', ['qris_static_smp_sma_smp', 'qris_static_smp_sma_sma']);
       }
+      qrisCache.clear();
       res.json({ message: `QRIS statis untuk divisi ${divMeta.name} berhasil dihapus/direset.` });
     }
   } catch (error) {
@@ -1275,11 +1306,11 @@ app.get('/api/admin/orders/export', authenticateAdmin, async (req, res) => {
       };
     });
 
-    const wb = xlsx.utils.book_new();
+    const wb = getXlsx().utils.book_new();
     const sheetTitle = division === 'sd' 
       ? 'Pesanan SD Islam Nazhirah' 
       : (division === 'smp_sma' ? 'Pesanan SMP-SMA Nazhirah' : 'Pesanan Buku Mumtaz');
-    const ws = xlsx.utils.json_to_sheet(excelData);
+    const ws = getXlsx().utils.json_to_sheet(excelData);
     
     // Adjust column widths roughly
     const wscols = [
@@ -1297,8 +1328,8 @@ app.get('/api/admin/orders/export', authenticateAdmin, async (req, res) => {
     ];
     ws['!cols'] = wscols;
 
-    xlsx.utils.book_append_sheet(wb, ws, sheetTitle);
-    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    getXlsx().utils.book_append_sheet(wb, ws, sheetTitle);
+    const buffer = getXlsx().write(wb, { type: 'buffer', bookType: 'xlsx' });
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename=daftar_pesanan_buku_${division}.xlsx`);
@@ -1387,8 +1418,8 @@ app.get('/api/admin/orders/export-invoice', authenticateAdmin, async (req, res) 
       'action_tagihan_jatuh_kedaluwarsa'
     ];
 
-    const wb = xlsx.utils.book_new();
-    const ws = xlsx.utils.json_to_sheet(excelData, { header: headers });
+    const wb = getXlsx().utils.book_new();
+    const ws = getXlsx().utils.json_to_sheet(excelData, { header: headers });
 
     // Set column widths
     ws['!cols'] = [
@@ -1411,8 +1442,8 @@ app.get('/api/admin/orders/export-invoice', authenticateAdmin, async (req, res) 
       { wch: 30 }  // action_tagihan_jatuh_kedaluwarsa
     ];
 
-    xlsx.utils.book_append_sheet(wb, ws, 'Invoice Pesanan Buku');
-    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    getXlsx().utils.book_append_sheet(wb, ws, 'Invoice Pesanan Buku');
+    const buffer = getXlsx().write(wb, { type: 'buffer', bookType: 'xlsx' });
 
     const exportDateStr = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -1441,15 +1472,15 @@ app.get('/api/admin/orders/export-recap', authenticateAdmin, async (req, res) =>
     } else if (kelas && kelas !== 'all') {
       classesToExport = [kelas];
     }
-    const wb = xlsx.utils.book_new();
+    const wb = getXlsx().utils.book_new();
 
     for (const cls of classesToExport) {
       // 1. Fetch books in this class
       const books = await dbQuery.all('SELECT id, name, price FROM books WHERE division = ? AND kelas = ? ORDER BY name ASC', [division, cls]);
       if (books.length === 0) {
         // If there are no books, write an informative sheet
-        const emptyWs = xlsx.utils.json_to_sheet([{ 'Nama Siswa': 'Belum ada daftar buku di kelas ini' }]);
-        xlsx.utils.book_append_sheet(wb, emptyWs, `Kelas ${cls}`);
+        const emptyWs = getXlsx().utils.json_to_sheet([{ 'Nama Siswa': 'Belum ada daftar buku di kelas ini' }]);
+        getXlsx().utils.book_append_sheet(wb, emptyWs, `Kelas ${cls}`);
         continue;
       }
 
@@ -1488,7 +1519,7 @@ app.get('/api/admin/orders/export-recap', authenticateAdmin, async (req, res) =>
         });
       }
 
-      const ws = xlsx.utils.json_to_sheet(sheetData, { header: headers });
+      const ws = getXlsx().utils.json_to_sheet(sheetData, { header: headers });
       
       // Auto-fit columns
       const wscols = [{ wch: 25 }]; // Nama Siswa
@@ -1497,10 +1528,10 @@ app.get('/api/admin/orders/export-recap', authenticateAdmin, async (req, res) =>
       });
       ws['!cols'] = wscols;
 
-      xlsx.utils.book_append_sheet(wb, ws, `Kelas ${cls}`);
+      getXlsx().utils.book_append_sheet(wb, ws, `Kelas ${cls}`);
     }
 
-    const buffer = xlsx.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    const buffer = getXlsx().write(wb, { type: 'buffer', bookType: 'xlsx' });
     let filenameSuffix = 'semua_kelas';
     if (kelas === 'smp_all') filenameSuffix = 'smp_kelas_7_8_9';
     else if (kelas === 'sma_all') filenameSuffix = 'sma_kelas_10_11_12';

@@ -326,6 +326,21 @@ async function initDatabase() {
       }
       await runSql(`UPDATE ${table} SET division = 'mumtaz' WHERE division IS NULL`);
     }
+
+    await runSql('PRAGMA journal_mode = WAL;');
+    await runSql('PRAGMA synchronous = NORMAL;');
+    await runSql('PRAGMA cache_size = -8000;');
+  }
+
+  const indexes = [
+    'CREATE INDEX IF NOT EXISTS idx_books_division_kelas ON books(division, kelas)',
+    'CREATE INDEX IF NOT EXISTS idx_students_division_kelas ON students(division, kelas)',
+    'CREATE INDEX IF NOT EXISTS idx_students_va ON students(va_number)',
+    'CREATE INDEX IF NOT EXISTS idx_orders_division ON orders(division)',
+    'CREATE INDEX IF NOT EXISTS idx_orders_va ON orders(va_number)'
+  ];
+  for (const idxSql of indexes) {
+    await dbQuery.run(idxSql);
   }
 
   // Seed default passwords for all divisions

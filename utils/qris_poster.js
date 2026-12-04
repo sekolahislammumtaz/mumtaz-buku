@@ -3,11 +3,12 @@ const path = require('path');
 const QRCode = require('qrcode');
 const { extractQRISDetails } = require('./qris');
 
-let CanvasModule = null;
-try {
-  CanvasModule = require('@napi-rs/canvas');
-} catch (e) {
-  CanvasModule = null;
+function getCanvasModule() {
+  try {
+    return require('@napi-rs/canvas');
+  } catch (e) {
+    return null;
+  }
 }
 
 const QR_BOX = {
@@ -81,6 +82,7 @@ async function generateQRISPosterBuffer(dynamicQrisString, options = {}) {
   const tplBuffer = getTemplateBuffer(division);
 
   // Jika @napi-rs/canvas tersedia (default aktif), gunakan canvas rendering berkualitas tinggi
+  const CanvasModule = getCanvasModule();
   if (CanvasModule && CanvasModule.createCanvas) {
     const { createCanvas, loadImage } = CanvasModule;
     const templateImg = await loadImage(tplBuffer);
